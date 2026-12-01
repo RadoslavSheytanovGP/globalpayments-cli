@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
@@ -9,8 +9,10 @@ import {
   installerEnvironment,
   detectAgentEditors,
   createLauncherScript,
+  installSkills,
   mergeAgentsGuide,
-  mergeMcpConfig
+  mergeMcpConfig,
+  verifySkillsInstallerTarball
 } from '../src/commands/agent.js';
 
 describe('agent setup helpers', () => {
@@ -150,5 +152,21 @@ describe('agent setup helpers', () => {
     });
 
     expect(env).toEqual({ PATH: '/usr/bin', NPM_CONFIG_REGISTRY: 'https://registry.npmjs.org/' });
+  });
+
+  it('rejects an unverified skills package before running the installer', async () => {
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(new Response('tampered package'));
+    const runInstaller = vi.fn(async () => {});
+
+    await expect(installSkills(process.cwd(), ['cursor'], fetchImpl, runInstaller)).rejects.toThrow(
+      /failed integrity verification/
+    );
+    expect(runInstaller).not.toHaveBeenCalled();
+  });
+
+  it('rejects skills installer tarballs that do not match the pinned digest', () => {
+    expect(() => verifySkillsInstallerTarball(Buffer.from('not the pinned package'))).toThrow(
+      /failed integrity verification/
+    );
   });
 });
