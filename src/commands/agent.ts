@@ -1,8 +1,10 @@
 import { execFile, spawn } from 'node:child_process';
+import { createHash, timingSafeEqual } from 'node:crypto';
 import { Command } from 'commander';
 import { statusMark, t } from '../ui/index.js';
 import { existsSync, lstatSync } from 'node:fs';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { ensureGitignoreEntries } from '../io/gitignore.js';
 import { runCommand } from '../contract/emit.js';
@@ -16,6 +18,9 @@ const SKILLS_REPOSITORY = 'globalpayments/agent-skills';
 /** Pinned like MCP_REVISION so a setup run installs exactly what was reviewed. */
 const SKILLS_REVISION = '545d77be3c72054eafee63cb5b0150843c43779d';
 const SKILLS_INSTALLER = 'skills@1.9.0';
+const SKILLS_INSTALLER_TARBALL = 'https://registry.npmjs.org/skills/-/skills-1.9.0.tgz';
+const SKILLS_INSTALLER_SHA512 = '8p27fa6SnpDLrGIpqbhNIHg8+uukR2lg/0qDoKPk85pU3/zyXiU67tEjvXHLrzybBefIAWpWZ2Oc+enlvSSVqg==';
+const MAX_SKILLS_INSTALLER_BYTES = 1_000_000;
 const MANAGED_START = '<!-- globalpayments-cli:start -->';
 const MANAGED_END = '<!-- globalpayments-cli:end -->';
 
@@ -223,6 +228,18 @@ export function installerEnvironment(env: NodeJS.ProcessEnv = process.env): Node
   );
 }
 
+export function verifySkillsInstallerTarball(contents: Uint8Array): void {
+  const actual = createHash('sha512').update(contents).digest();
+  const expected = Buffer.from(SKILLS_INSTALLER_SHA512, 'base64');
+  if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) {
+    throw new GlobalPaymentsError(
+      ERROR_CODES.E_AGENT_SETUP_FAILED,
+      `The ${SKILLS_INSTALLER} package failed integrity verification.`,
+      { details: { package: SKILLS_INSTALLER } }
+    );
+  }
+}
+
 function runInstaller(command: 'git' | 'npm' | 'npx' | 'node', args: string[], cwd: string): Promise<void> {
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, {
@@ -254,6 +271,104 @@ function runInstaller(command: 'git' | 'npm' | 'npx' | 'node', args: string[], c
       );
     });
   });
+}
+
+export async function installSkills(
+  root: string,
+  editors: AgentEditor[],
+  fetchImpl: typeof fetch = fetch,
+  run: (args: string[], cwd: string) => Promise<void> = (args, cwd) => runInstaller('npm', args, cwd)
+): Promise<void> {
+  const temporaryDirectory = await mkdtemp(path.join(tmpdir(), 'globalpayments-skills-'));
+  try {
+    let response: Response;
+    try {
+      response = await fetchImpl(SKILLS_INSTALLER_TARBALL, {
+        redirect: 'error',
+        signal: AbortSignal.timeout(30_000)
+      });
+    } catch (error) {
+      throw new GlobalPaymentsError(
+        ERROR_CODES.E_AGENT_SETUP_FAILED,
+        `Unable to download the ${SKILLS_INSTALLER} package.`,
+        { cause: error }
+      );
+    }
+
+    if (!response.ok) {
+      throw new GlobalPaymentsError(
+        ERROR_CODES.E_AGENT_SETUP_FAILED,
+        `Unable to download the ${SKILLS_INSTALLER} package (HTTP ${response.status}).`,
+        { details: { status: response.status } }
+      );
+    }
+
+    const declaredSize = Number(response.headers.get('content-length'));
+    if (Number.isFinite(declaredSize) && declaredSize > MAX_SKILLS_INSTALLER_BYTES) {
+      throw new GlobalPaymentsError(
+        ERROR_CODES.E_AGENT_SETUP_FAILED,
+        `The ${SKILLS_INSTALLER} package exceeds the download size limit.`
+      );
+    }
+
+    const reader = response.body?.getReader();
+    if (!reader) {
+      throw new GlobalPaymentsError(
+        ERROR_CODES.E_AGENT_SETUP_FAILED,
+        `The ${SKILLS_INSTALLER} package response was empty.`
+      );
+    }
+
+    const chunks: Buffer[] = [];
+    let size = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > MAX_SKILLS_INSTALLER_BYTES) {
+        await reader.cancel();
+        throw new GlobalPaymentsError(
+          ERROR_CODES.E_AGENT_SETUP_FAILED,
+          `The ${SKILLS_INSTALLER} package exceeds the download size limit.`
+        );
+      }
+      chunks.push(Buffer.from(value));
+    }
+
+    const tarball = Buffer.concat(chunks, size);
+    verifySkillsInstallerTarball(tarball);
+    const tarballPath = path.join(temporaryDirectory, 'skills-1.9.0.tgz');
+    await writeFile(tarballPath, tarball, { flag: 'wx', mode: 0o600 });
+
+    const skillArgs = [
+      'exec',
+      '--yes',
+      '--ignore-scripts',
+      '--package',
+      tarballPath,
+      '--',
+      'skills',
+      'add',
+      `${SKILLS_REPOSITORY}@${SKILLS_REVISION}`,
+      '--skill',
+      '*',
+      '--copy'
+    ];
+    for (const editor of editors) {
+      skillArgs.push('--agent', skillAgent(editor));
+    }
+    skillArgs.push('--yes');
+    await run(skillArgs, root);
+  } catch (error) {
+    if (error instanceof GlobalPaymentsError) throw error;
+    throw new GlobalPaymentsError(
+      ERROR_CODES.E_AGENT_SETUP_FAILED,
+      `Unable to install SDK skills using the verified ${SKILLS_INSTALLER} package.`,
+      { cause: error }
+    );
+  } finally {
+    await rm(temporaryDirectory, { recursive: true, force: true });
+  }
 }
 
 function gitOutput(args: string[], cwd: string): Promise<string> {
@@ -427,20 +542,7 @@ export function registerAgentCommands(program: Command): void {
           await writeFile(path.join(installDirectory, 'launch-mcp.mjs'), createLauncherScript(), 'utf8');
 
           reportProgress(`Installing SDK skills for ${editors.join(', ')}.`);
-          const skillArgs = [
-            '--yes',
-            SKILLS_INSTALLER,
-            'add',
-            `${SKILLS_REPOSITORY}@${SKILLS_REVISION}`,
-            '--skill',
-            '*',
-            '--copy'
-          ];
-          for (const editor of editors) {
-            skillArgs.push('--agent', skillAgent(editor));
-          }
-          skillArgs.push('--yes');
-          await runInstaller('npx', skillArgs, root);
+          await installSkills(root, editors);
 
           for (const editor of editors) {
             configFiles.push(await writeMcpConfig(root, editor, launcherConfig(editor)));
